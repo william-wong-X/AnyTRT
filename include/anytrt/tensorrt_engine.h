@@ -7,6 +7,8 @@
 #include <NvInfer.h>
 
 #include "anytrt/common.h"
+#include "anytrt/postprocessor.h"
+#include "anytrt/preprocessor.h"
 #include "anytrt/types.h"
 
 namespace anytrt
@@ -31,6 +33,17 @@ public:
         const std::vector<void*>& outputs,
         int batch_size = 1);
 
+    void setPreprocessor(std::unique_ptr<IPreprocessor> preprocessor);
+    void setPostprocessor(std::unique_ptr<IPostprocessor> postprocessor);
+
+    void setPreprocessor(const std::string& name);
+    void setPostprocessor(const std::string& name);
+
+    IPreprocessor* getPreprocessor() const { return preprocessor_.get(); }
+    IPostprocessor* getPostprocessor() const { return postprocessor_.get(); }
+
+    nvinfer1::ICudaEngine* getEngine() const { return engine_.get(); }
+
 private:
     void initGPU();
     void buildEngine(const std::string& onnx_path);
@@ -48,6 +61,9 @@ private:
 
     std::vector<void*> device_buffers_;
     std::vector<size_t> buffer_sizes_;
+
+    std::unique_ptr<IPreprocessor> preprocessor_;
+    std::unique_ptr<IPostprocessor> postprocessor_;
 };
 
 } // namespace anytrt

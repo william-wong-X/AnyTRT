@@ -1,4 +1,4 @@
-#include "anytrt/model_loader.h"
+#include "model_loader.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -8,7 +8,7 @@
 #include <NvInfer.h>
 #include <NvOnnxParser.h>
 
-#include "anytrt/int8_calibrator.h"
+#include "int8_calibrator.h"
 
 namespace anytrt
 {

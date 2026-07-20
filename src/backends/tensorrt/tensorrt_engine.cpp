@@ -9,7 +9,8 @@
 #include <NvInferPlugin.h>
 #include <cuda_runtime.h>
 
-#include "anytrt/model_loader.h"
+#include "model_loader.h"
+#include "anytrt/processor_registry.h"
 
 namespace anytrt
 {
@@ -267,6 +268,44 @@ void TensorRTEngine::infer(
     }
 
     CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
+void TensorRTEngine::setPreprocessor(std::unique_ptr<IPreprocessor> preprocessor)
+{
+    preprocessor_ = std::move(preprocessor);
+    if (preprocessor_ && engine_)
+    {
+        preprocessor_->configure(engine_.get());
+    }
+}
+
+void TensorRTEngine::setPostprocessor(std::unique_ptr<IPostprocessor> postprocessor)
+{
+    postprocessor_ = std::move(postprocessor);
+    if (postprocessor_ && engine_)
+    {
+        postprocessor_->configure(engine_.get());
+    }
+}
+
+void TensorRTEngine::setPreprocessor(const std::string& name)
+{
+    auto pre = ProcessorRegistry::instance().createPreprocessor(engine_.get(), name);
+    if (!pre)
+    {
+        throw std::runtime_error("Unknown preprocessor: " + name);
+    }
+    setPreprocessor(std::move(pre));
+}
+
+void TensorRTEngine::setPostprocessor(const std::string& name)
+{
+    auto post = ProcessorRegistry::instance().createPostprocessor(engine_.get(), name);
+    if (!post)
+    {
+        throw std::runtime_error("Unknown postprocessor: " + name);
+    }
+    setPostprocessor(std::move(post));
 }
 
 } // namespace anytrt

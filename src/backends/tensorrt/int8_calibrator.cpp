@@ -1,4 +1,4 @@
-#include "anytrt/int8_calibrator.h"
+#include "int8_calibrator.h"
 
 #include <algorithm>
 #include <cstring>
