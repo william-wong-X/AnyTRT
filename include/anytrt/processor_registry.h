@@ -92,16 +92,19 @@ private:
         switch (type)
         {
         case ModelType::kClassification:
+        case ModelType::kFeatureExtraction:
+        case ModelType::kSuperResolution:
+        case ModelType::kOCR:
+        case ModelType::kDepthEstimation:
+        case ModelType::kSemanticSegmentation:
             return "classifier";
         case ModelType::kObjectDetection:
         case ModelType::kInstanceSegmentation:
+        case ModelType::kPoseEstimation:
             return "detector";
-        case ModelType::kSemanticSegmentation:
-            return "segmenter";
-        case ModelType::kDepthEstimation:
-            return "depth";
-        case ModelType::kSuperResolution:
-            return "super_resolution";
+        case ModelType::kAudioASR:
+        case ModelType::kTimeSeries:
+            return "";
         default:
             return "";
         }
@@ -113,6 +116,7 @@ private:
         switch (type)
         {
         case ModelType::kClassification:
+        case ModelType::kFeatureExtraction:
             return "classifier";
         case ModelType::kObjectDetection:
             return "detector";
@@ -122,8 +126,16 @@ private:
             return "segmenter";
         case ModelType::kDepthEstimation:
             return "depth";
+        case ModelType::kPoseEstimation:
+            return "pose";
         case ModelType::kSuperResolution:
             return "super_resolution";
+        case ModelType::kOCR:
+            return "ocr";
+        case ModelType::kAudioASR:
+            return "asr";
+        case ModelType::kTimeSeries:
+            return "timeseries";
         default:
             return "";
         }

@@ -18,7 +18,11 @@ enum class ModelType
     kInstanceSegmentation,
     kPoseEstimation,
     kDepthEstimation,
-    kSuperResolution
+    kSuperResolution,
+    kOCR,
+    kAudioASR,
+    kTimeSeries,
+    kFeatureExtraction
 };
 
 inline const char* modelTypeToString(ModelType type)
@@ -39,6 +43,14 @@ inline const char* modelTypeToString(ModelType type)
         return "depth_estimation";
     case ModelType::kSuperResolution:
         return "super_resolution";
+    case ModelType::kOCR:
+        return "ocr";
+    case ModelType::kAudioASR:
+        return "audio_asr";
+    case ModelType::kTimeSeries:
+        return "time_series";
+    case ModelType::kFeatureExtraction:
+        return "feature_extraction";
     default:
         return "unknown";
     }
@@ -53,6 +65,10 @@ inline ModelType stringToModelType(const std::string& str)
     if (str == "pose_estimation") return ModelType::kPoseEstimation;
     if (str == "depth_estimation") return ModelType::kDepthEstimation;
     if (str == "super_resolution") return ModelType::kSuperResolution;
+    if (str == "ocr") return ModelType::kOCR;
+    if (str == "audio_asr") return ModelType::kAudioASR;
+    if (str == "time_series") return ModelType::kTimeSeries;
+    if (str == "feature_extraction") return ModelType::kFeatureExtraction;
     return ModelType::kUnknown;
 }
 
@@ -69,6 +85,18 @@ inline bool isImageInput(const TensorMeta& tensor)
     return tensor.dims.nbDims == 4 &&
            tensor.dims.d[1] == 3 &&
            tensor.dims.d[0] == -1;
+}
+
+inline bool isSpectrogramInput(const TensorMeta& tensor)
+{
+    // Audio spectrogram: (N, 1, freq, time) or (N, C, T, F)
+    return tensor.dims.nbDims == 4 && tensor.dims.d[0] == -1;
+}
+
+inline bool isSequenceInput(const TensorMeta& tensor)
+{
+    // Time series: (N, seq_len, features) or (N, features, seq_len)
+    return tensor.dims.nbDims == 3 && tensor.dims.d[0] == -1;
 }
 
 inline bool dimsEqualExceptBatch(const nvinfer1::Dims& a, const nvinfer1::Dims& b)
@@ -107,49 +135,121 @@ inline ModelType detectModelType(nvinfer1::ICudaEngine* engine)
         return ModelType::kUnknown;
     }
 
-    // Name-based heuristics
+    // ============================================================
+    // 1. Name-based heuristics (strongest signal)
+    // ============================================================
     for (const auto& o : outputs)
     {
         std::string lower_name = o.name;
         std::transform(lower_name.begin(), lower_name.end(),
             lower_name.begin(), ::tolower);
 
+        // Object detection
         if (lower_name.find("detection") != std::string::npos ||
             lower_name.find("boxes") != std::string::npos ||
             lower_name.find("bbox") != std::string::npos)
         {
             return ModelType::kObjectDetection;
         }
+
+        // Classification
         if (lower_name.find("logit") != std::string::npos ||
             lower_name.find("softmax") != std::string::npos ||
-            lower_name.find("prob") != std::string::npos)
+            lower_name.find("prob") != std::string::npos ||
+            lower_name.find("class_score") != std::string::npos)
         {
             return ModelType::kClassification;
         }
+
+        // Depth
         if (lower_name.find("depth") != std::string::npos)
         {
             return ModelType::kDepthEstimation;
         }
+
+        // Pose / keypoints
+        if (lower_name.find("keypoint") != std::string::npos ||
+            lower_name.find("heatmap") != std::string::npos ||
+            lower_name.find("pose") != std::string::npos)
+        {
+            return ModelType::kPoseEstimation;
+        }
+
+        // OCR / text
+        if (lower_name.find("logits") != std::string::npos &&
+            lower_name.find("text") != std::string::npos)
+        {
+            return ModelType::kOCR;
+        }
+
+        // Segmentation
+        if (lower_name.find("mask") != std::string::npos &&
+            lower_name.find("segment") != std::string::npos)
+        {
+            return ModelType::kSemanticSegmentation;
+        }
     }
 
-    // Shape-based heuristics
+    // ============================================================
+    // 2. Non-image inputs (audio, time series)
+    // ============================================================
+
+    // Audio ASR: spectrogram input + 3D output (N, T', vocab)
+    if (inputs.size() == 1 && isSpectrogramInput(inputs[0]))
+    {
+        for (const auto& o : outputs)
+        {
+            if (o.dims.nbDims == 3)
+            {
+                return ModelType::kAudioASR;
+            }
+        }
+    }
+
+    // Time series: sequence input + sequence output
+    if (inputs.size() == 1 && isSequenceInput(inputs[0]))
+    {
+        for (const auto& o : outputs)
+        {
+            if (o.dims.nbDims == 3)
+            {
+                return ModelType::kTimeSeries;
+            }
+        }
+    }
+
+    // ============================================================
+    // 3. Image-based shape heuristics
+    // ============================================================
     if (inputs.size() == 1 && isImageInput(inputs[0]))
     {
+        // --- Single output ---
         if (outputs.size() == 1)
         {
             const auto& out = outputs[0];
 
+            // Classification: (N, num_classes)
             if (out.dims.nbDims == 2)
             {
                 return ModelType::kClassification;
             }
 
+            // Feature extraction: (N, embedding_dim) where dim is large
+            // and no spatial structure
+            if (out.dims.nbDims == 2 && out.dims.d[1] > 128)
+            {
+                return ModelType::kFeatureExtraction;
+            }
+
             if (out.dims.nbDims == 4)
             {
+                // Depth: single channel output
                 if (out.dims.d[1] == 1)
                 {
                     return ModelType::kDepthEstimation;
                 }
+
+                // Semantic segmentation: same spatial dims, more channels
                 if (dimsEqualExceptBatch(out.dims, inputs[0].dims))
                 {
                     if (out.dims.d[1] > inputs[0].dims.d[1])
@@ -157,6 +257,14 @@ inline ModelType detectModelType(nvinfer1::ICudaEngine* engine)
                         return ModelType::kSemanticSegmentation;
                     }
                 }
+
+                // Pose estimation: (N, num_keypoints, H', W') heatmap
+                if (out.dims.d[1] >= 14 && out.dims.d[1] <= 100 &&
+                    dimsEqualExceptBatch(out.dims, inputs[0].dims))
+                {
+                    return ModelType::kPoseEstimation;
+                }
+
                 // Super-resolution: same channels, larger spatial
                 if (out.dims.d[1] == inputs[0].dims.d[1] &&
                     (out.dims.d[2] > inputs[0].dims.d[2] ||
@@ -165,13 +273,21 @@ inline ModelType detectModelType(nvinfer1::ICudaEngine* engine)
                     return ModelType::kSuperResolution;
                 }
             }
+
+            // OCR: 3D output (N, seq_len, vocab_size)
+            if (out.dims.nbDims == 3)
+            {
+                return ModelType::kOCR;
+            }
         }
 
+        // --- Multiple outputs ---
         if (outputs.size() >= 2)
         {
             bool has_bbox = false;
             bool has_score = false;
             bool has_mask = false;
+            bool has_keypoint = false;
 
             for (const auto& o : outputs)
             {
@@ -194,12 +310,29 @@ inline ModelType detectModelType(nvinfer1::ICudaEngine* engine)
                 {
                     has_mask = true;
                 }
+                else if (lower_name.find("keypoint") != std::string::npos ||
+                         lower_name.find("landmark") != std::string::npos)
+                {
+                    has_keypoint = true;
+                }
             }
 
+            // Instance segmentation: bbox + score + mask
+            if (has_bbox && has_score && has_mask)
+            {
+                return ModelType::kInstanceSegmentation;
+            }
+
+            // Object detection: bbox + score
             if (has_bbox && has_score)
             {
-                return has_mask ? ModelType::kInstanceSegmentation
-                                : ModelType::kObjectDetection;
+                return ModelType::kObjectDetection;
+            }
+
+            // Pose estimation: bbox + keypoint
+            if (has_bbox && has_keypoint)
+            {
+                return ModelType::kPoseEstimation;
             }
         }
     }
