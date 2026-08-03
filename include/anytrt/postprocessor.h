@@ -14,6 +14,7 @@ public:
 
     virtual void process(
         const void* device_output,
+        int batch_size,
         void* result) = 0;
 };
 

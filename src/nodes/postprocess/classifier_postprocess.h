@@ -2,31 +2,30 @@
 
 #include <vector>
 
+#include <opencv2/core.hpp>
+#include <cuda_runtime.h>
+
 #include "anytrt/postprocessor.h"
+#include "anytrt/types.h"
 
 namespace anytrt
 {
 
-struct ClassificationResult
-{
-    int top_class = -1;
-    float top_confidence = 0.0f;
-    std::vector<float> probabilities;
-};
-
 class ClassifierPostprocessor : public IPostprocessor
 {
 public:
-    explicit ClassifierPostprocessor(int top_k = 5);
+    ClassifierPostprocessor() = default;
+    ClassifierPostprocessor(int top_k);
 
     void configure(nvinfer1::ICudaEngine* engine) override;
     void process(
         const void* device_output,
+        int batch_size,
         void* result) override;
 
 private:
-    int top_k_ = 5;
     int num_classes_ = 0;
+    int top_k_ = 5;
     std::vector<float> host_buffer_;
 };
 

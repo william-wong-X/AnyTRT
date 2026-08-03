@@ -35,4 +35,35 @@ struct TensorInfo
     size_t byte_size = 0;
 };
 
+struct BBox
+{
+    float x = 0, y = 0, width = 0, height = 0;
+};
+
+struct ClassifyResult
+{
+    int class_id = 0;
+    float confidence = 0;
+    std::vector<std::pair<int, float>> top_k;
+};
+
+struct DetectResult
+{
+    BBox bbox;
+    int class_id = 0;
+    float confidence = 0;
+};
+
+struct PoseKeypoint
+{
+    float x = 0, y = 0, confidence = 0;
+    PoseKeypoint() = default;
+    PoseKeypoint(float x_, float y_, float c_) : x(x_), y(y_), confidence(c_) {}
+};
+
+struct PoseResult
+{
+    std::vector<PoseKeypoint> keypoints;
+};
+
 } // namespace anytrt

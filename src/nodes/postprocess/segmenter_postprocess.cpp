@@ -1,17 +1,11 @@
 #include "segmenter_postprocess.h"
 
-#include <algorithm>
-#include <cstring>
-
 #include <cuda_runtime.h>
+
+#include "kernels/cuda_kernels.h"
 
 namespace anytrt
 {
-
-SegmenterPostprocessor::SegmenterPostprocessor(int num_classes)
-    : num_classes_(num_classes)
-{
-}
 
 void SegmenterPostprocessor::configure(nvinfer1::ICudaEngine* engine)
 {
@@ -25,8 +19,8 @@ void SegmenterPostprocessor::configure(nvinfer1::ICudaEngine* engine)
             if (dims.nbDims == 4)
             {
                 num_classes_ = dims.d[1];
-                output_h_ = dims.d[2];
-                output_w_ = dims.d[3];
+                height_ = dims.d[2];
+                width_ = dims.d[3];
                 break;
             }
         }
@@ -35,43 +29,32 @@ void SegmenterPostprocessor::configure(nvinfer1::ICudaEngine* engine)
 
 void SegmenterPostprocessor::process(
     const void* device_output,
+    int batch_size,
     void* result)
 {
-    size_t total = num_classes_ * output_h_ * output_w_;
-    host_buffer_.resize(total);
-    cudaMemcpy(
+    auto& seg_maps = *static_cast<std::vector<cv::Mat>*>(result);
+    seg_maps.clear();
+
+    size_t spatial = height_ * width_;
+    host_buffer_.resize(batch_size * spatial);
+
+    kernels::launchArgmax(
+        static_cast<const float*>(device_output),
         host_buffer_.data(),
-        device_output,
-        total * sizeof(float),
-        cudaMemcpyDeviceToHost);
+        batch_size,
+        num_classes_,
+        spatial,
+        0);
 
-    SegmentationResult* out =
-        static_cast<SegmentationResult*>(result);
-    out->height = output_h_;
-    out->width = output_w_;
-    out->num_classes = num_classes_;
-    out->class_map.resize(output_h_ * output_w_);
+    cudaDeviceSynchronize();
 
-    // Argmax per pixel
-    for (int h = 0; h < output_h_; ++h)
+    for (int b = 0; b < batch_size; ++b)
     {
-        for (int w = 0; w < output_w_; ++w)
-        {
-            int best_class = 0;
-            float best_val = host_buffer_[0 * output_h_ * output_w_ +
-                                          h * output_w_ + w];
-            for (int c = 1; c < num_classes_; ++c)
-            {
-                float val = host_buffer_[c * output_h_ * output_w_ +
-                                         h * output_w_ + w];
-                if (val > best_val)
-                {
-                    best_val = val;
-                    best_class = c;
-                }
-            }
-            out->class_map[h * output_w_ + w] = best_class;
-        }
+        cv::Mat seg(height_, width_, CV_32SC1,
+            host_buffer_.data() + b * spatial);
+        cv::Mat seg_u8;
+        seg.convertTo(seg_u8, CV_8UC1);
+        seg_maps.push_back(seg_u8);
     }
 }
 

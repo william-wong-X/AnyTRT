@@ -2,8 +2,11 @@
 
 #include <opencv2/imgproc.hpp>
 #include <opencv2/imgcodecs.hpp>
+#include <opencv2/cudawarping.hpp>
+#include <opencv2/cudaarithm.hpp>
 
 #include "image_utils.h"
+#include "kernels/cuda_kernels.h"
 
 namespace anytrt
 {
@@ -41,30 +44,49 @@ void ClassifierPreprocessor::process(
     int batch_size)
 {
     const cv::Mat* images = static_cast<const cv::Mat*>(input_data);
-    int c = 3;
-    size_t single_size = c * input_h_ * input_w_;
-    host_buffer_.resize(batch_size * single_size);
 
+    // Upload to GPU
+    std::vector<cv::cuda::GpuMat> gpu_images;
+    uploadBatch(images, gpu_images, batch_size);
+
+    // Resize on GPU
+    std::vector<cv::cuda::GpuMat> resized;
+    resizeBatchGPU(gpu_images, resized, input_h_, input_w_, false);
+
+    // Concatenate batch: (N,H,W,3) -> flatten for kernel
+    cv::cuda::GpuMat flat;
     for (int b = 0; b < batch_size; ++b)
     {
-        cv::Mat resized;
-        resizeAndNormalize(
-            images[b], resized, input_h_, input_w_,
-            mean_, std_, false);
-
-        std::vector<float> chw_data;
-        normalizeAndHWC2CHW(resized, chw_data, mean_, std_);
-        std::memcpy(
-            host_buffer_.data() + b * single_size,
-            chw_data.data(),
-            single_size * sizeof(float));
+        cv::cuda::GpuMat chw_buf;
+        resized[b].copyTo(chw_buf);
     }
 
-    cudaMemcpyAsync(
-        device_output,
-        host_buffer_.data(),
-        host_buffer_.size() * sizeof(float),
-        cudaMemcpyHostToDevice);
+    // Upload mean/std to GPU
+    cv::cuda::GpuMat d_mean(1, 3, CV_32FC1, const_cast<float*>(mean_.data()));
+    cv::cuda::GpuMat d_std(1, 3, CV_32FC1, const_cast<float*>(std_.data()));
+
+    // Process each image: normalize + HWC2CHW via kernel
+    for (int b = 0; b < batch_size; ++b)
+    {
+        // Convert to float and normalize on GPU
+        cv::cuda::GpuMat img_f32;
+        resized[b].convertTo(img_f32, CV_32FC3);
+
+        // Subtract mean, divide std (per-channel)
+        cv::cuda::GpuMat normalized;
+        cv::cuda::subtract(img_f32, d_mean, normalized);
+        cv::cuda::divide(normalized, d_std, normalized);
+
+        // HWC2CHW via CUDA kernel
+        float* src_ptr = reinterpret_cast<float*>(normalized.data);
+        float* dst_ptr = reinterpret_cast<float*>(
+            static_cast<char*>(device_output) +
+            b * 3 * input_h_ * input_w_ * sizeof(float));
+
+        cudaStream_t stream = 0;
+        kernels::launchHWC2CHW(
+            src_ptr, dst_ptr, 1, 3, input_h_, input_w_, stream);
+    }
 }
 
 } // namespace anytrt

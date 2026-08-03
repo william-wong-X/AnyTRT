@@ -2,6 +2,10 @@
 
 #include <vector>
 
+#include <opencv2/core.hpp>
+#include <opencv2/cudawarping.hpp>
+#include <cuda_runtime.h>
+
 #include "anytrt/preprocessor.h"
 
 namespace anytrt
@@ -28,7 +32,6 @@ private:
     bool use_letterbox_ = true;
     std::vector<float> mean_{0.0f, 0.0f, 0.0f};
     std::vector<float> std_{1.0f, 1.0f, 1.0f};
-    std::vector<float> host_buffer_;
 };
 
 } // namespace anytrt

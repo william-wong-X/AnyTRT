@@ -48,3 +48,6 @@ Testing/
 # Python (if used for scripts)
 __pycache__/
 *.pyc
+
+# AI coding agent config
+AGENTS.md

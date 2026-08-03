@@ -92,21 +92,23 @@ private:
         switch (type)
         {
         case ModelType::kClassification:
+            return "classifier";
+        case ModelType::kObjectDetection:
+        case ModelType::kInstanceSegmentation:
+            return "detector";
+        case ModelType::kSemanticSegmentation:
+            return "segmenter";
         case ModelType::kFeatureExtraction:
         case ModelType::kSuperResolution:
         case ModelType::kOCR:
         case ModelType::kDepthEstimation:
-        case ModelType::kSemanticSegmentation:
-            return "classifier";
-        case ModelType::kObjectDetection:
-        case ModelType::kInstanceSegmentation:
         case ModelType::kPoseEstimation:
-            return "detector";
+            return "generic";
         case ModelType::kAudioASR:
         case ModelType::kTimeSeries:
             return "";
         default:
-            return "";
+            return "generic";
         }
     }
 

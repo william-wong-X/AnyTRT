@@ -2,6 +2,10 @@
 
 #include <vector>
 
+#include <opencv2/core.hpp>
+#include <opencv2/cudawarping.hpp>
+#include <cuda_runtime.h>
+
 #include "anytrt/preprocessor.h"
 
 namespace anytrt

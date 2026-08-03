@@ -1,10 +1,9 @@
 #include "classifier_postprocess.h"
 
 #include <algorithm>
-#include <cmath>
-#include <numeric>
-
 #include <cuda_runtime.h>
+
+#include "kernels/cuda_kernels.h"
 
 namespace anytrt
 {
@@ -34,44 +33,43 @@ void ClassifierPostprocessor::configure(nvinfer1::ICudaEngine* engine)
 
 void ClassifierPostprocessor::process(
     const void* device_output,
+    int batch_size,
     void* result)
 {
-    host_buffer_.resize(num_classes_);
+    auto& detections = *static_cast<std::vector<ClassifyResult>*>(result);
+    detections.clear();
+
+    host_buffer_.resize(batch_size * num_classes_);
     cudaMemcpy(
         host_buffer_.data(),
         device_output,
-        num_classes_ * sizeof(float),
+        batch_size * num_classes_ * sizeof(float),
         cudaMemcpyDeviceToHost);
 
-    // Softmax
-    float max_val = *std::max_element(
-        host_buffer_.begin(), host_buffer_.end());
-    float sum = 0.0f;
-    for (auto& v : host_buffer_)
+    for (int b = 0; b < batch_size; ++b)
     {
-        v = std::exp(v - max_val);
-        sum += v;
+        const float* scores = host_buffer_.data() + b * num_classes_;
+
+        std::vector<int> indices(num_classes_);
+        for (int i = 0; i < num_classes_; ++i)
+            indices[i] = i;
+
+        int k = std::min(top_k_, num_classes_);
+        std::partial_sort(
+            indices.begin(),
+            indices.begin() + k,
+            indices.end(),
+            [&scores](int a, int b) { return scores[a] > scores[b]; });
+
+        ClassifyResult det;
+        det.class_id = indices[0];
+        det.confidence = scores[indices[0]];
+        for (int i = 0; i < k; ++i)
+        {
+            det.top_k.emplace_back(indices[i], scores[indices[i]]);
+        }
+        detections.push_back(det);
     }
-    for (auto& v : host_buffer_)
-    {
-        v /= sum;
-    }
-
-    ClassificationResult* out =
-        static_cast<ClassificationResult*>(result);
-    out->probabilities = host_buffer_;
-
-    // Top-k
-    std::vector<int> indices(num_classes_);
-    std::iota(indices.begin(), indices.end(), 0);
-    std::partial_sort(
-        indices.begin(),
-        indices.begin() + std::min(top_k_, num_classes_),
-        indices.end(),
-        [&](int a, int b) { return host_buffer_[a] > host_buffer_[b]; });
-
-    out->top_class = indices[0];
-    out->top_confidence = host_buffer_[indices[0]];
 }
 
 } // namespace anytrt

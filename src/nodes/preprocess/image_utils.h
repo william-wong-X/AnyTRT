@@ -3,65 +3,60 @@
 #include <vector>
 
 #include <opencv2/core.hpp>
+#include <opencv2/cudawarping.hpp>
+#include <opencv2/cudaarithm.hpp>
+#include <cuda_runtime.h>
 
 namespace anytrt
 {
 
-inline void resizeAndNormalize(
-    const cv::Mat& src,
-    cv::Mat& dst,
-    int target_h,
-    int target_w,
-    const std::vector<float>& mean,
-    const std::vector<float>& std,
-    bool letterbox)
+inline void uploadBatch(
+    const cv::Mat* images,
+    std::vector<cv::cuda::GpuMat>& gpu_images,
+    int batch_size)
 {
-    if (letterbox)
+    gpu_images.resize(batch_size);
+    for (int i = 0; i < batch_size; ++i)
     {
-        float scale = std::min(
-            static_cast<float>(target_w) / src.cols,
-            static_cast<float>(target_h) / src.rows);
-        int new_w = static_cast<int>(src.cols * scale);
-        int new_h = static_cast<int>(src.rows * scale);
-
-        cv::Mat resized;
-        cv::resize(src, resized, cv::Size(new_w, new_h));
-
-        dst = cv::Mat::zeros(target_h, target_w, CV_32FC3);
-        int pad_top = (target_h - new_h) / 2;
-        int pad_left = (target_w - new_w) / 2;
-
-        cv::Mat roi = dst(cv::Rect(pad_left, pad_top, new_w, new_h));
-        resized.convertTo(roi, CV_32FC3);
-    }
-    else
-    {
-        cv::resize(src, dst, cv::Size(target_w, target_h));
-        dst.convertTo(dst, CV_32FC3, 1.0 / 255.0);
+        gpu_images[i].upload(images[i]);
     }
 }
 
-inline void normalizeAndHWC2CHW(
-    cv::Mat& img,
-    std::vector<float>& output,
-    const std::vector<float>& mean,
-    const std::vector<float>& std)
+inline void resizeBatchGPU(
+    const std::vector<cv::cuda::GpuMat>& src,
+    std::vector<cv::cuda::GpuMat>& dst,
+    int target_h,
+    int target_w,
+    bool letterbox)
 {
-    int h = img.rows;
-    int w = img.cols;
-    int c = img.channels();
-    output.resize(c * h * w);
-
-    for (int ch = 0; ch < c; ++ch)
+    dst.resize(src.size());
+    for (size_t i = 0; i < src.size(); ++i)
     {
-        for (int row = 0; row < h; ++row)
+        if (letterbox)
         {
-            for (int col = 0; col < w; ++col)
-            {
-                float val = img.at<cv::Vec3f>(row, col)[ch];
-                val = (val - mean[ch]) / std[ch];
-                output[ch * h * w + row * w + col] = val;
-            }
+            float scale = std::min(
+                static_cast<float>(target_w) / src[i].cols,
+                static_cast<float>(target_h) / src[i].rows);
+            int new_w = static_cast<int>(src[i].cols * scale);
+            int new_h = static_cast<int>(src[i].rows * scale);
+
+            cv::cuda::GpuMat resized;
+            cv::cuda::resize(src[i], resized, cv::Size(new_w, new_h));
+
+            cv::Mat zeros_cpu = cv::Mat::zeros(target_h, target_w, CV_32FC3);
+            cv::cuda::GpuMat padded;
+            padded.upload(zeros_cpu);
+
+            cv::cuda::GpuMat roi(
+                padded,
+                cv::Rect((target_w - new_w) / 2, (target_h - new_h) / 2, new_w, new_h));
+            resized.convertTo(roi, CV_32FC3);
+            dst[i] = padded;
+        }
+        else
+        {
+            cv::cuda::resize(src[i], dst[i], cv::Size(target_w, target_h));
+            dst[i].convertTo(dst[i], CV_32FC3, 1.0 / 255.0);
         }
     }
 }
