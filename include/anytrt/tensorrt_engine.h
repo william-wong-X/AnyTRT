@@ -33,6 +33,8 @@ public:
         const std::vector<void*>& outputs,
         int batch_size = 1);
 
+    std::vector<std::vector<int>> getActualOutputShapes() const;
+
     void setPreprocessor(std::unique_ptr<IPreprocessor> preprocessor);
     void setPostprocessor(std::unique_ptr<IPostprocessor> postprocessor);
 

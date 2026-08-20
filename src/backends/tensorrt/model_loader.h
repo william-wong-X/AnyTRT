@@ -25,7 +25,9 @@ public:
         const std::string& engine_path);
 
 private:
-    static std::string getEngineCachePath(const std::string& onnx_path);
+    static std::string getEngineCachePath(
+        const std::string& onnx_path,
+        const EngineConfig& config);
     static bool isCacheValid(
         const std::string& onnx_path,
         const std::string& engine_path);

@@ -217,6 +217,30 @@ void TensorRTEngine::infer(
     int32_t nb_tensors = engine_->getNbIOTensors();
     int input_idx = 0;
     int output_idx = 0;
+    int nb_inputs = 0;
+    int nb_outputs = 0;
+
+    for (int32_t i = 0; i < nb_tensors; ++i)
+    {
+        const char* name = engine_->getIOTensorName(i);
+        if (engine_->getTensorIOMode(name) == nvinfer1::TensorIOMode::kINPUT)
+            ++nb_inputs;
+        else
+            ++nb_outputs;
+    }
+
+    if (inputs.size() < static_cast<size_t>(nb_inputs))
+    {
+        throw std::runtime_error(
+            "Too few input buffers: got " + std::to_string(inputs.size()) +
+            ", expected " + std::to_string(nb_inputs));
+    }
+    if (outputs.size() < static_cast<size_t>(nb_outputs))
+    {
+        throw std::runtime_error(
+            "Too few output buffers: got " + std::to_string(outputs.size()) +
+            ", expected " + std::to_string(nb_outputs));
+    }
 
     for (int32_t i = 0; i < nb_tensors; ++i)
     {
@@ -224,16 +248,27 @@ void TensorRTEngine::infer(
 
         if (engine_->getTensorIOMode(name) == nvinfer1::TensorIOMode::kINPUT)
         {
+            nvinfer1::Dims shape = engine_->getTensorShape(name);
             if (config_.enable_dynamic_batch)
             {
-                nvinfer1::Dims dims = engine_->getTensorShape(name);
-                dims.d[0] = batch_size;
-                context_->setInputShape(name, dims);
+                shape.d[0] = batch_size;
+                context_->setInputShape(name, shape);
             }
+            else if (shape.d[0] == -1)
+            {
+                throw std::runtime_error(
+                    "Dynamic input '" + std::string(name) +
+                    "' requires enable_dynamic_batch = true");
+            }
+
+            nvinfer1::Dims bound = context_->getTensorShape(name);
+            size_t bytes = getVolume(bound) * getDataTypeSize(
+                engine_->getTensorDataType(name));
+
             CUDA_CHECK(cudaMemcpyAsync(
                 device_buffers_[i],
                 inputs[input_idx],
-                buffer_sizes_[i],
+                bytes,
                 cudaMemcpyHostToDevice,
                 stream_));
             context_->setTensorAddress(name, device_buffers_[i]);
@@ -257,10 +292,14 @@ void TensorRTEngine::infer(
         const char* name = engine_->getIOTensorName(i);
         if (engine_->getTensorIOMode(name) == nvinfer1::TensorIOMode::kOUTPUT)
         {
+            nvinfer1::Dims shape = context_->getTensorShape(name);
+            size_t bytes = getVolume(shape) * getDataTypeSize(
+                engine_->getTensorDataType(name));
+
             CUDA_CHECK(cudaMemcpyAsync(
                 outputs[output_idx],
                 device_buffers_[i],
-                buffer_sizes_[i],
+                bytes,
                 cudaMemcpyDeviceToHost,
                 stream_));
             ++output_idx;
@@ -268,6 +307,23 @@ void TensorRTEngine::infer(
     }
 
     CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
+std::vector<std::vector<int>> TensorRTEngine::getActualOutputShapes() const
+{
+    std::vector<std::vector<int>> shapes;
+    int32_t nb_tensors = engine_->getNbIOTensors();
+
+    for (int32_t i = 0; i < nb_tensors; ++i)
+    {
+        const char* name = engine_->getIOTensorName(i);
+        if (engine_->getTensorIOMode(name) == nvinfer1::TensorIOMode::kOUTPUT)
+        {
+            nvinfer1::Dims dims = context_->getTensorShape(name);
+            shapes.emplace_back(dims.d, dims.d + dims.nbDims);
+        }
+    }
+    return shapes;
 }
 
 void TensorRTEngine::setPreprocessor(std::unique_ptr<IPreprocessor> preprocessor)

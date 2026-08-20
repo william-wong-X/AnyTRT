@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <sstream>
 
 #include <NvInfer.h>
 #include <NvOnnxParser.h>
@@ -31,10 +32,20 @@ std::vector<char> ModelLoader::loadEngineFile(const std::string& engine_path)
     return engine_data;
 }
 
-std::string ModelLoader::getEngineCachePath(const std::string& onnx_path)
+std::string ModelLoader::getEngineCachePath(
+    const std::string& onnx_path,
+    const EngineConfig& config)
 {
     fs::path onnx_file(onnx_path);
-    return onnx_file.replace_extension(".engine").string();
+    std::string stem = onnx_file.stem().string();
+
+    std::ostringstream oss;
+    oss << stem << "_"
+        << static_cast<int>(config.precision) << "_"
+        << "b" << config.max_batch_size << "_"
+        << "o" << config.opt_batch_size;
+
+    return (onnx_file.parent_path() / (oss.str() + ".engine")).string();
 }
 
 bool ModelLoader::isCacheValid(
@@ -56,7 +67,7 @@ std::vector<char> ModelLoader::buildFromOnnx(
     nvinfer1::ILogger& logger,
     const EngineConfig& config)
 {
-    std::string engine_path = getEngineCachePath(onnx_path);
+    std::string engine_path = getEngineCachePath(onnx_path, config);
 
     if (isCacheValid(onnx_path, engine_path))
     {
@@ -100,34 +111,77 @@ std::vector<char> ModelLoader::buildFromOnnx(
     config_ptr->setMemoryPoolLimit(
         nvinfer1::MemoryPoolType::kWORKSPACE, 1ULL << 30);
 
-    if (config.enable_dynamic_batch)
+    // Create a single optimization profile that covers all dynamic inputs.
+    // Only batch (dimension 0) is supported as dynamic; any other dynamic
+    // dimension in the ONNX model is rejected with a clear error.
+    nvinfer1::IOptimizationProfile* profile =
+        builder->createOptimizationProfile();
+    bool has_dynamic = false;
+    bool needs_profile = config.enable_dynamic_batch;
+
+    for (int i = 0; i < network->getNbInputs(); ++i)
     {
+        auto* input = network->getInput(i);
+        nvinfer1::Dims dims = input->getDimensions();
+        std::string name = input->getName();
+
+        for (int d = 0; d < dims.nbDims; ++d)
+        {
+            if (dims.d[d] == -1)
+            {
+                if (d == 0)
+                {
+                    has_dynamic = true;
+                    if (!needs_profile)
+                    {
+                        throw std::runtime_error(
+                            "Model has dynamic batch dimension but "
+                            "enable_dynamic_batch is false");
+                    }
+                }
+                else
+                {
+                    throw std::runtime_error(
+                        "Unsupported dynamic dimension: input '" + name +
+                        "' has dynamic dimension at index " + std::to_string(d) +
+                        ". Only the batch dimension (index 0) is supported.");
+                }
+            }
+        }
+    }
+
+    if (has_dynamic && needs_profile)
+    {
+        if (!profile)
+        {
+            throw std::runtime_error("Failed to create optimization profile");
+        }
+
         for (int i = 0; i < network->getNbInputs(); ++i)
         {
             auto* input = network->getInput(i);
             nvinfer1::Dims dims = input->getDimensions();
+
+            nvinfer1::Dims min_shape = dims;
+            nvinfer1::Dims opt_shape = dims;
+            nvinfer1::Dims max_shape = dims;
             if (dims.d[0] == -1)
             {
-                nvinfer1::IOptimizationProfile* profile =
-                    builder->createOptimizationProfile();
-
-                nvinfer1::Dims min_shape = dims;
-                nvinfer1::Dims opt_shape = dims;
-                nvinfer1::Dims max_shape = dims;
                 min_shape.d[0] = 1;
                 opt_shape.d[0] = config.opt_batch_size;
                 max_shape.d[0] = config.max_batch_size;
-
-                std::string name = input->getName();
-                profile->setDimensions(name.c_str(),
-                    nvinfer1::OptProfileSelector::kMIN, min_shape);
-                profile->setDimensions(name.c_str(),
-                    nvinfer1::OptProfileSelector::kOPT, opt_shape);
-                profile->setDimensions(name.c_str(),
-                    nvinfer1::OptProfileSelector::kMAX, max_shape);
-                config_ptr->addOptimizationProfile(profile);
             }
+
+            const char* name = input->getName();
+            profile->setDimensions(name,
+                nvinfer1::OptProfileSelector::kMIN, min_shape);
+            profile->setDimensions(name,
+                nvinfer1::OptProfileSelector::kOPT, opt_shape);
+            profile->setDimensions(name,
+                nvinfer1::OptProfileSelector::kMAX, max_shape);
         }
+
+        config_ptr->addOptimizationProfile(profile);
     }
 
     uint32_t flags = 0;
