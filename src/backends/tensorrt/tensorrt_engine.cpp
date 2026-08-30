@@ -10,7 +10,6 @@
 #include <cuda_runtime.h>
 
 #include "model_loader.h"
-#include "anytrt/processor_registry.h"
 
 namespace anytrt
 {
@@ -24,26 +23,16 @@ size_t getDataTypeSize(nvinfer1::DataType type)
 {
     switch (type)
     {
-    case nvinfer1::DataType::kFLOAT:
-        return 4;
-    case nvinfer1::DataType::kHALF:
-        return 2;
-    case nvinfer1::DataType::kINT8:
-        return 1;
-    case nvinfer1::DataType::kINT32:
-        return 4;
-    case nvinfer1::DataType::kBOOL:
-        return 1;
-    case nvinfer1::DataType::kUINT8:
-        return 1;
-    case nvinfer1::DataType::kBF16:
-        return 2;
-    case nvinfer1::DataType::kINT64:
-        return 8;
-    case nvinfer1::DataType::kFP8:
-        return 1;
-    default:
-        return 4;
+    case nvinfer1::DataType::kFLOAT: return 4;
+    case nvinfer1::DataType::kHALF:  return 2;
+    case nvinfer1::DataType::kINT8:  return 1;
+    case nvinfer1::DataType::kINT32: return 4;
+    case nvinfer1::DataType::kBOOL:  return 1;
+    case nvinfer1::DataType::kUINT8: return 1;
+    case nvinfer1::DataType::kBF16:  return 2;
+    case nvinfer1::DataType::kINT64: return 8;
+    case nvinfer1::DataType::kFP8:   return 1;
+    default: return 4;
     }
 }
 
@@ -68,10 +57,7 @@ TensorRTEngine::~TensorRTEngine()
 {
     for (void* buf : device_buffers_)
     {
-        if (buf)
-        {
-            cudaFree(buf);
-        }
+        if (buf) cudaFree(buf);
     }
 }
 
@@ -85,67 +71,100 @@ void TensorRTEngine::initGPU()
         throw std::runtime_error(
             "Invalid GPU device ID: " + std::to_string(config_.device_id));
     }
-
-    cudaDeviceProp prop;
-    CUDA_CHECK(cudaGetDeviceProperties(&prop, config_.device_id));
 }
 
 void TensorRTEngine::load(const std::string& model_path)
 {
     initGPU();
-
     initLibNvInferPlugins(static_cast<void*>(&logger_), "");
 
     std::string ext = fs::path(model_path).extension().string();
     std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
 
     if (ext == ".onnx")
-    {
         buildEngine(model_path);
-    }
     else if (ext == ".engine" || ext == ".plan")
-    {
-        auto data = ModelLoader::loadEngineFile(model_path);
-        loadEngine(data);
-    }
+        loadEngine(ModelLoader::loadEngineFile(model_path));
     else
-    {
         throw std::runtime_error("Unsupported model format: " + ext);
-    }
 
     setupContext();
     allocateBuffers();
 }
 
+void TensorRTEngine::loadFromConfig(const std::string& config_path)
+{
+    auto config = parsePipelineConfig(config_path);
+    config_ = config.engine;
+    load(config_.model_path);
+
+    auto& pre_reg = PreStageRegistry::instance();
+    auto& post_reg = PostStageRegistry::instance();
+
+    if (config.preprocess.isPreset())
+    {
+        throw std::runtime_error(
+            "Preprocess preset '" + config.preprocess.preset_name +
+            "' not implemented yet. Use pipeline instead.");
+    }
+    else if (!config.preprocess.stages.empty())
+    {
+        Pipeline<IPreStage, PreContext> pipeline;
+        for (auto& sc : config.preprocess.stages)
+        {
+            auto stage = pre_reg.create(sc.name);
+            if (!stage)
+                throw std::runtime_error("Unknown preprocess stage: " + sc.name);
+            if (!sc.params.is_null())
+                stage->configureParams(sc.params);
+            pipeline.addStage(std::move(stage));
+        }
+        pre_pipeline_ = std::move(pipeline);
+    }
+
+    if (config.postprocess.isPreset())
+    {
+        throw std::runtime_error(
+            "Postprocess preset '" + config.postprocess.preset_name +
+            "' not implemented yet. Use pipeline instead.");
+    }
+    else if (!config.postprocess.stages.empty())
+    {
+        Pipeline<IPostStage, PostContext> pipeline;
+        for (auto& sc : config.postprocess.stages)
+        {
+            auto stage = post_reg.create(sc.name);
+            if (!stage)
+                throw std::runtime_error("Unknown postprocess stage: " + sc.name);
+            if (!sc.params.is_null())
+                stage->configureParams(sc.params);
+            pipeline.addStage(std::move(stage));
+        }
+        post_pipeline_ = std::move(pipeline);
+    }
+}
+
 void TensorRTEngine::buildEngine(const std::string& onnx_path)
 {
-    auto engine_data = ModelLoader::buildFromOnnx(onnx_path, logger_, config_);
-    loadEngine(engine_data);
+    loadEngine(ModelLoader::buildFromOnnx(onnx_path, logger_, config_));
 }
 
 void TensorRTEngine::loadEngine(const std::vector<char>& engine_data)
 {
     runtime_.reset(nvinfer1::createInferRuntime(logger_));
     if (!runtime_)
-    {
         throw std::runtime_error("Failed to create TensorRT runtime");
-    }
 
-    engine_.reset(runtime_->deserializeCudaEngine(
-        engine_data.data(), engine_data.size()));
+    engine_.reset(runtime_->deserializeCudaEngine(engine_data.data(), engine_data.size()));
     if (!engine_)
-    {
         throw std::runtime_error("Failed to deserialize engine");
-    }
 }
 
 void TensorRTEngine::setupContext()
 {
     context_.reset(engine_->createExecutionContext());
     if (!context_)
-    {
         throw std::runtime_error("Failed to create execution context");
-    }
 }
 
 void TensorRTEngine::allocateBuffers()
@@ -159,10 +178,8 @@ void TensorRTEngine::allocateBuffers()
         const char* name = engine_->getIOTensorName(i);
         nvinfer1::Dims dims = engine_->getTensorShape(name);
         nvinfer1::DataType dtype = engine_->getTensorDataType(name);
-
         size_t byte_size = getVolume(dims) * getDataTypeSize(dtype);
         buffer_sizes_[i] = byte_size;
-
         CUDA_CHECK(cudaMalloc(&device_buffers_[i], byte_size));
     }
 }
@@ -171,7 +188,6 @@ std::vector<TensorInfo> TensorRTEngine::getInputTensors() const
 {
     std::vector<TensorInfo> inputs;
     int32_t nb_tensors = engine_->getNbIOTensors();
-
     for (int32_t i = 0; i < nb_tensors; ++i)
     {
         const char* name = engine_->getIOTensorName(i);
@@ -192,7 +208,6 @@ std::vector<TensorInfo> TensorRTEngine::getOutputTensors() const
 {
     std::vector<TensorInfo> outputs;
     int32_t nb_tensors = engine_->getNbIOTensors();
-
     for (int32_t i = 0; i < nb_tensors; ++i)
     {
         const char* name = engine_->getIOTensorName(i);
@@ -217,35 +232,10 @@ void TensorRTEngine::infer(
     int32_t nb_tensors = engine_->getNbIOTensors();
     int input_idx = 0;
     int output_idx = 0;
-    int nb_inputs = 0;
-    int nb_outputs = 0;
 
     for (int32_t i = 0; i < nb_tensors; ++i)
     {
         const char* name = engine_->getIOTensorName(i);
-        if (engine_->getTensorIOMode(name) == nvinfer1::TensorIOMode::kINPUT)
-            ++nb_inputs;
-        else
-            ++nb_outputs;
-    }
-
-    if (inputs.size() < static_cast<size_t>(nb_inputs))
-    {
-        throw std::runtime_error(
-            "Too few input buffers: got " + std::to_string(inputs.size()) +
-            ", expected " + std::to_string(nb_inputs));
-    }
-    if (outputs.size() < static_cast<size_t>(nb_outputs))
-    {
-        throw std::runtime_error(
-            "Too few output buffers: got " + std::to_string(outputs.size()) +
-            ", expected " + std::to_string(nb_outputs));
-    }
-
-    for (int32_t i = 0; i < nb_tensors; ++i)
-    {
-        const char* name = engine_->getIOTensorName(i);
-
         if (engine_->getTensorIOMode(name) == nvinfer1::TensorIOMode::kINPUT)
         {
             nvinfer1::Dims shape = engine_->getTensorShape(name);
@@ -254,23 +244,10 @@ void TensorRTEngine::infer(
                 shape.d[0] = batch_size;
                 context_->setInputShape(name, shape);
             }
-            else if (shape.d[0] == -1)
-            {
-                throw std::runtime_error(
-                    "Dynamic input '" + std::string(name) +
-                    "' requires enable_dynamic_batch = true");
-            }
-
             nvinfer1::Dims bound = context_->getTensorShape(name);
-            size_t bytes = getVolume(bound) * getDataTypeSize(
-                engine_->getTensorDataType(name));
-
-            CUDA_CHECK(cudaMemcpyAsync(
-                device_buffers_[i],
-                inputs[input_idx],
-                bytes,
-                cudaMemcpyHostToDevice,
-                stream_));
+            size_t bytes = getVolume(bound) * getDataTypeSize(engine_->getTensorDataType(name));
+            CUDA_CHECK(cudaMemcpyAsync(device_buffers_[i], inputs[input_idx], bytes,
+                cudaMemcpyHostToDevice, stream_));
             context_->setTensorAddress(name, device_buffers_[i]);
             ++input_idx;
         }
@@ -282,9 +259,7 @@ void TensorRTEngine::infer(
     }
 
     if (!context_->enqueueV3(stream_))
-    {
         throw std::runtime_error("TensorRT inference failed");
-    }
 
     output_idx = 0;
     for (int32_t i = 0; i < nb_tensors; ++i)
@@ -293,15 +268,9 @@ void TensorRTEngine::infer(
         if (engine_->getTensorIOMode(name) == nvinfer1::TensorIOMode::kOUTPUT)
         {
             nvinfer1::Dims shape = context_->getTensorShape(name);
-            size_t bytes = getVolume(shape) * getDataTypeSize(
-                engine_->getTensorDataType(name));
-
-            CUDA_CHECK(cudaMemcpyAsync(
-                outputs[output_idx],
-                device_buffers_[i],
-                bytes,
-                cudaMemcpyDeviceToHost,
-                stream_));
+            size_t bytes = getVolume(shape) * getDataTypeSize(engine_->getTensorDataType(name));
+            CUDA_CHECK(cudaMemcpyAsync(outputs[output_idx], device_buffers_[i], bytes,
+                cudaMemcpyDeviceToHost, stream_));
             ++output_idx;
         }
     }
@@ -309,11 +278,84 @@ void TensorRTEngine::infer(
     CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 
+void TensorRTEngine::infer(const cv::Mat* images, int batch_size)
+{
+    if (!pre_pipeline_.empty())
+    {
+        pre_ctx_.batch_size = batch_size;
+        pre_ctx_.cpu_images.assign(images, images + batch_size);
+
+        auto input_tensors = getInputTensors();
+        if (!input_tensors.empty())
+        {
+            nvinfer1::Dims dims = engine_->getTensorShape(input_tensors[0].name.c_str());
+            if (dims.nbDims == 4)
+            {
+                pre_ctx_.target_h = dims.d[2];
+                pre_ctx_.target_w = dims.d[3];
+            }
+        }
+
+        pre_ctx_.device_output = device_buffers_[0];
+        pre_ctx_.stream = stream_;
+        pre_pipeline_.run(pre_ctx_);
+    }
+
+    int32_t nb_tensors = engine_->getNbIOTensors();
+    for (int32_t i = 0; i < nb_tensors; ++i)
+    {
+        const char* name = engine_->getIOTensorName(i);
+        if (engine_->getTensorIOMode(name) == nvinfer1::TensorIOMode::kINPUT)
+        {
+            nvinfer1::Dims shape = engine_->getTensorShape(name);
+            if (config_.enable_dynamic_batch)
+            {
+                shape.d[0] = batch_size;
+                context_->setInputShape(name, shape);
+            }
+            context_->setTensorAddress(name, device_buffers_[i]);
+        }
+        else
+        {
+            context_->setTensorAddress(name, device_buffers_[i]);
+        }
+    }
+
+    if (!context_->enqueueV3(stream_))
+        throw std::runtime_error("TensorRT inference failed");
+
+    raw_output_.clear();
+    for (int32_t i = 0; i < nb_tensors; ++i)
+    {
+        const char* name = engine_->getIOTensorName(i);
+        if (engine_->getTensorIOMode(name) == nvinfer1::TensorIOMode::kOUTPUT)
+        {
+            nvinfer1::Dims shape = context_->getTensorShape(name);
+            size_t count = getVolume(shape);
+            size_t bytes = count * getDataTypeSize(engine_->getTensorDataType(name));
+
+            std::vector<float> host_buf(count);
+            CUDA_CHECK(cudaMemcpyAsync(host_buf.data(), device_buffers_[i], bytes,
+                cudaMemcpyDeviceToHost, stream_));
+            CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+            post_ctx_.device_data = device_buffers_[i];
+            post_ctx_.shape.assign(shape.d, shape.d + shape.nbDims);
+            post_ctx_.batch_size = batch_size;
+            post_ctx_.host_data = std::move(host_buf);
+        }
+    }
+
+    if (!post_pipeline_.empty())
+    {
+        post_pipeline_.run(post_ctx_);
+    }
+}
+
 std::vector<std::vector<int>> TensorRTEngine::getActualOutputShapes() const
 {
     std::vector<std::vector<int>> shapes;
     int32_t nb_tensors = engine_->getNbIOTensors();
-
     for (int32_t i = 0; i < nb_tensors; ++i)
     {
         const char* name = engine_->getIOTensorName(i);
@@ -326,42 +368,14 @@ std::vector<std::vector<int>> TensorRTEngine::getActualOutputShapes() const
     return shapes;
 }
 
-void TensorRTEngine::setPreprocessor(std::unique_ptr<IPreprocessor> preprocessor)
+void TensorRTEngine::setPreprocessPipeline(Pipeline<IPreStage, PreContext> pipeline)
 {
-    preprocessor_ = std::move(preprocessor);
-    if (preprocessor_ && engine_)
-    {
-        preprocessor_->configure(engine_.get());
-    }
+    pre_pipeline_ = std::move(pipeline);
 }
 
-void TensorRTEngine::setPostprocessor(std::unique_ptr<IPostprocessor> postprocessor)
+void TensorRTEngine::setPostprocessPipeline(Pipeline<IPostStage, PostContext> pipeline)
 {
-    postprocessor_ = std::move(postprocessor);
-    if (postprocessor_ && engine_)
-    {
-        postprocessor_->configure(engine_.get());
-    }
-}
-
-void TensorRTEngine::setPreprocessor(const std::string& name)
-{
-    auto pre = ProcessorRegistry::instance().createPreprocessor(engine_.get(), name);
-    if (!pre)
-    {
-        throw std::runtime_error("Unknown preprocessor: " + name);
-    }
-    setPreprocessor(std::move(pre));
-}
-
-void TensorRTEngine::setPostprocessor(const std::string& name)
-{
-    auto post = ProcessorRegistry::instance().createPostprocessor(engine_.get(), name);
-    if (!post)
-    {
-        throw std::runtime_error("Unknown postprocessor: " + name);
-    }
-    setPostprocessor(std::move(post));
+    post_pipeline_ = std::move(pipeline);
 }
 
 } // namespace anytrt
