@@ -1,5 +1,9 @@
 #include "argmax.h"
 
+#include <vector>
+
+#include "../../kernels/cuda_kernels.h"
+
 namespace anytrt
 {
 
@@ -38,6 +42,27 @@ void ArgmaxStage::process(PostContext& ctx)
     for (int i = 0; i < batch * spatial; ++i)
         ctx.host_data[i] = static_cast<float>(argmax_result[i]);
 
+    ctx.shape = {batch, 1, h, w};
+}
+
+void ArgmaxGpuStage::process(PostContext& ctx)
+{
+    if (ctx.shape.size() < 4) return;
+
+    int batch = ctx.shape[0];
+    int channels = ctx.shape[1];
+    int h = ctx.shape[2];
+    int w = ctx.shape[3];
+    size_t need = static_cast<size_t>(batch) * h * w * sizeof(int);
+
+    void* ws = ensureDeviceBuffer(&ctx.device_ws, &ctx.device_ws_bytes, need);
+    kernels::launchArgmax(
+        reinterpret_cast<const float*>(ctx.device_data),
+        reinterpret_cast<int*>(ws),
+        batch, channels, h * w, ctx.stream);
+
+    ctx.device_data = ws;
+    ctx.device_dtype = PostDType::kI32;
     ctx.shape = {batch, 1, h, w};
 }
 

@@ -63,6 +63,8 @@ PipelineSpec parsePipelineSpec(const nlohmann::json& j)
         {
             StageConfig stage;
             stage.name = item["stage"].get<std::string>();
+            if (item.contains("impl"))
+                stage.impl = item["impl"].get<std::string>();
             if (item.contains("params"))
                 stage.params = item["params"];
             spec.stages.push_back(std::move(stage));
@@ -109,6 +111,89 @@ PipelineConfig parsePipelineConfigFromString(const std::string& json_str)
     }
 
     return config;
+}
+
+void fuseCanonicalPrepareChain(PipelineSpec& spec)
+{
+    auto& stages = spec.stages;
+    size_t i = 0;
+
+    while (i < stages.size())
+    {
+        if (stages[i].name == "prepare")
+        {
+            ++i;
+            continue;
+        }
+
+        // Match the maximal contiguous run:
+        //   [bgr2rgb]? [scale]? [normalize]? hwc2chw
+        size_t j = i;
+        bool swap_rb = false;
+        bool has_scale = false;
+        bool has_normalize = false;
+        double factor = 1.0;
+        std::vector<float> mean{0.0f, 0.0f, 0.0f};
+        std::vector<float> stdv{1.0f, 1.0f, 1.0f};
+
+        if (j < stages.size() && stages[j].name == "bgr2rgb")
+        {
+            swap_rb = true;
+            ++j;
+        }
+        if (j < stages.size() && stages[j].name == "scale")
+        {
+            has_scale = true;
+            factor = 1.0 / 255.0;
+            if (stages[j].params.is_object() && stages[j].params.contains("factor"))
+                factor = stages[j].params["factor"].get<double>();
+            ++j;
+        }
+        if (j < stages.size() && stages[j].name == "normalize")
+        {
+            has_normalize = true;
+            if (stages[j].params.is_object())
+            {
+                if (stages[j].params.contains("mean"))
+                    mean = stages[j].params["mean"].get<std::vector<float>>();
+                if (stages[j].params.contains("std"))
+                    stdv = stages[j].params["std"].get<std::vector<float>>();
+            }
+            ++j;
+        }
+        if (j < stages.size() && stages[j].name == "hwc2chw")
+        {
+            // The run must sit right after uint8-producing stages, otherwise
+            // the source dtype is unknown and the kernel would misread it.
+            bool uint8_source = (i == 0);
+            if (i > 0)
+            {
+                const std::string& prev = stages[i - 1].name;
+                uint8_source = prev == "upload" || prev == "resize" ||
+                               prev == "letterbox" || prev == "bgr2rgb";
+            }
+
+            if (uint8_source)
+            {
+                nlohmann::json p;
+                p["swap_rb"] = swap_rb;
+                p["factor"] = has_scale ? factor : 1.0;
+                p["mean"] = mean;
+                p["std"] = stdv;
+
+                StageConfig prepare;
+                prepare.name = "prepare";
+                prepare.params = p;
+
+                stages[i] = std::move(prepare);
+                stages.erase(stages.begin() + i + 1, stages.begin() + j + 1);
+                ++i;
+                continue;
+            }
+        }
+
+        ++i;
+    }
 }
 
 } // namespace anytrt

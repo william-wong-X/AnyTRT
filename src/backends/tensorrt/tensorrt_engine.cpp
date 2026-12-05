@@ -9,6 +9,9 @@
 #include <NvInferPlugin.h>
 #include <cuda_runtime.h>
 
+#include <opencv2/core/cuda.hpp>
+#include <opencv2/core/cuda_stream_accessor.hpp>
+
 #include "model_loader.h"
 
 namespace anytrt
@@ -59,6 +62,7 @@ TensorRTEngine::~TensorRTEngine()
     {
         if (buf) cudaFree(buf);
     }
+    freeDeviceBuffer(&post_ctx_.device_ws, &post_ctx_.device_ws_bytes);
 }
 
 void TensorRTEngine::initGPU()
@@ -76,6 +80,7 @@ void TensorRTEngine::initGPU()
 void TensorRTEngine::load(const std::string& model_path)
 {
     initGPU();
+    registerAllStages();
     initLibNvInferPlugins(static_cast<void*>(&logger_), "");
 
     std::string ext = fs::path(model_path).extension().string();
@@ -98,8 +103,19 @@ void TensorRTEngine::loadFromConfig(const std::string& config_path)
     config_ = config.engine;
     load(config_.model_path);
 
+    // Canonical fusion at config level (GPU only: prepare is a CUDA kernel).
+    if (gpuAvailable())
+        fuseCanonicalPrepareChain(config.preprocess);
+
     auto& pre_reg = PreStageRegistry::instance();
     auto& post_reg = PostStageRegistry::instance();
+
+    auto resolveDevice = [](const std::string& impl) -> Device
+    {
+        if (impl == "cpu") return Device::kCPU;
+        if (impl == "gpu") return Device::kGPU;
+        return gpuAvailable() ? Device::kGPU : Device::kCPU;
+    };
 
     if (config.preprocess.isPreset())
     {
@@ -112,14 +128,21 @@ void TensorRTEngine::loadFromConfig(const std::string& config_path)
         Pipeline<IPreStage, PreContext> pipeline;
         for (auto& sc : config.preprocess.stages)
         {
-            auto stage = pre_reg.create(sc.name);
+            Device device = resolveDevice(sc.impl);
+            auto stage = pre_reg.create(sc.name, device);
             if (!stage)
-                throw std::runtime_error("Unknown preprocess stage: " + sc.name);
+            {
+                throw std::runtime_error(
+                    "Unknown preprocess stage (or missing " +
+                    std::string(device == Device::kGPU ? "GPU" : "CPU") +
+                    " implementation): " + sc.name);
+            }
             if (!sc.params.is_null())
                 stage->configureParams(sc.params);
             pipeline.addStage(std::move(stage));
         }
         pre_pipeline_ = std::move(pipeline);
+        pre_pipeline_.validate();
     }
 
     if (config.postprocess.isPreset())
@@ -133,14 +156,21 @@ void TensorRTEngine::loadFromConfig(const std::string& config_path)
         Pipeline<IPostStage, PostContext> pipeline;
         for (auto& sc : config.postprocess.stages)
         {
-            auto stage = post_reg.create(sc.name);
+            Device device = resolveDevice(sc.impl);
+            auto stage = post_reg.create(sc.name, device);
             if (!stage)
-                throw std::runtime_error("Unknown postprocess stage: " + sc.name);
+            {
+                throw std::runtime_error(
+                    "Unknown postprocess stage (or missing " +
+                    std::string(device == Device::kGPU ? "GPU" : "CPU") +
+                    " implementation): " + sc.name);
+            }
             if (!sc.params.is_null())
                 stage->configureParams(sc.params);
             pipeline.addStage(std::move(stage));
         }
         post_pipeline_ = std::move(pipeline);
+        post_pipeline_.validate();
     }
 }
 
@@ -284,6 +314,8 @@ void TensorRTEngine::infer(const cv::Mat* images, int batch_size)
     {
         pre_ctx_.batch_size = batch_size;
         pre_ctx_.cpu_images.assign(images, images + batch_size);
+        pre_ctx_.stream = stream_;
+        pre_ctx_.cv_stream = cv::cuda::StreamAccessor::wrapStream(stream_);
 
         auto input_tensors = getInputTensors();
         if (!input_tensors.empty())
@@ -297,7 +329,6 @@ void TensorRTEngine::infer(const cv::Mat* images, int batch_size)
         }
 
         pre_ctx_.device_output = device_buffers_[0];
-        pre_ctx_.stream = stream_;
         pre_pipeline_.run(pre_ctx_);
     }
 
@@ -324,26 +355,57 @@ void TensorRTEngine::infer(const cv::Mat* images, int batch_size)
     if (!context_->enqueueV3(stream_))
         throw std::runtime_error("TensorRT inference failed");
 
-    raw_output_.clear();
+    runPostPipeline(batch_size);
+}
+
+void TensorRTEngine::runPostPipeline(int batch_size)
+{
+    post_ctx_.batch_size = batch_size;
+    post_ctx_.stream = stream_;
+
+    // Locate the primary (first) output tensor.
+    int32_t nb_tensors = engine_->getNbIOTensors();
+    int first_output = -1;
+    nvinfer1::Dims out_shape;
     for (int32_t i = 0; i < nb_tensors; ++i)
     {
         const char* name = engine_->getIOTensorName(i);
         if (engine_->getTensorIOMode(name) == nvinfer1::TensorIOMode::kOUTPUT)
         {
-            nvinfer1::Dims shape = context_->getTensorShape(name);
-            size_t count = getVolume(shape);
-            size_t bytes = count * getDataTypeSize(engine_->getTensorDataType(name));
-
-            std::vector<float> host_buf(count);
-            CUDA_CHECK(cudaMemcpyAsync(host_buf.data(), device_buffers_[i], bytes,
-                cudaMemcpyDeviceToHost, stream_));
-            CUDA_CHECK(cudaStreamSynchronize(stream_));
-
-            post_ctx_.device_data = device_buffers_[i];
-            post_ctx_.shape.assign(shape.d, shape.d + shape.nbDims);
-            post_ctx_.batch_size = batch_size;
-            post_ctx_.host_data = std::move(host_buf);
+            first_output = i;
+            out_shape = context_->getTensorShape(name);
+            break;
         }
+    }
+    if (first_output < 0) return;
+
+    // GPU-first pipeline: dense reductions run on device and the chain itself
+    // decides when to cross to host (via the 'download' stage). Full-download
+    // mode: empty pipeline or CPU-first chain gets the whole raw tensor.
+    bool gpu_first =
+        !post_pipeline_.empty() &&
+        post_pipeline_.firstInputForm() == DataForm::kDeviceBlob;
+
+    post_ctx_.shape.assign(out_shape.d, out_shape.d + out_shape.nbDims);
+    post_ctx_.device_data = device_buffers_[first_output];
+    post_ctx_.device_dtype = PostDType::kF32;
+
+    if (gpu_first)
+    {
+        raw_output_.clear();
+    }
+    else
+    {
+        size_t count = 1;
+        for (int d : post_ctx_.shape) count *= static_cast<size_t>(d);
+        post_ctx_.host_data.resize(count);
+        CUDA_CHECK(cudaMemcpyAsync(post_ctx_.host_data.data(), device_buffers_[first_output],
+            count * sizeof(float), cudaMemcpyDeviceToHost, stream_));
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+        // getRawOutput() mirrors the primary output (reused storage, no
+        // per-frame allocation).
+        raw_output_.assign(post_ctx_.host_data.begin(), post_ctx_.host_data.end());
     }
 
     if (!post_pipeline_.empty())

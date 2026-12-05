@@ -10,6 +10,7 @@ add_library(anytrt_nodes STATIC
     preprocess/stages/scale.cpp
     preprocess/stages/normalize.cpp
     preprocess/stages/hwc2chw.cpp
+    preprocess/stages/prepare.cpp
     postprocess/stages/conf_filter.cpp
     postprocess/stages/nms.cpp
     postprocess/stages/topk.cpp
@@ -20,6 +21,7 @@ add_library(anytrt_nodes STATIC
     postprocess/stages/ctc_decode.cpp
     postprocess/stages/denorm_to_mat.cpp
     postprocess/stages/pose_heatmap_decode.cpp
+    postprocess/stages/download.cpp
 )
 
 target_include_directories(anytrt_nodes

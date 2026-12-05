@@ -47,6 +47,12 @@ public:
     const std::vector<std::vector<std::string>>& getTexts() const { return post_ctx_.texts; }
     const std::vector<cv::Mat>& getImages() const { return post_ctx_.images; }
     const std::vector<std::vector<float>>& getFeatures() const { return post_ctx_.features; }
+    const std::vector<PoseResult>& getPoses() const { return post_ctx_.poses; }
+
+    // getRawOutput(): host copy of the FIRST output tensor. Populated when the
+    // post pipeline is empty or starts with a CPU stage (full download mode).
+    // Left empty when the pipeline consumes the device tensor directly (GPU
+    // segments + 'download'), in which case use the structured getters above.
 
     nvinfer1::ICudaEngine* getEngine() const { return engine_.get(); }
 
@@ -59,6 +65,7 @@ private:
     void loadEngine(const std::vector<char>& engine_data);
     void allocateBuffers();
     void setupContext();
+    void runPostPipeline(int batch_size);
 
     EngineConfig config_;
     TRTLogger logger_;
