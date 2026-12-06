@@ -1,4 +1,5 @@
 #include "anytrt/tensorrt_engine.h"
+#include "anytrt/pipeline_config.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -8,9 +9,6 @@
 #include <NvInfer.h>
 #include <NvInferPlugin.h>
 #include <cuda_runtime.h>
-
-#include <opencv2/core/cuda.hpp>
-#include <opencv2/core/cuda_stream_accessor.hpp>
 
 #include "model_loader.h"
 
@@ -62,7 +60,6 @@ TensorRTEngine::~TensorRTEngine()
     {
         if (buf) cudaFree(buf);
     }
-    freeDeviceBuffer(&post_ctx_.device_ws, &post_ctx_.device_ws_bytes);
 }
 
 void TensorRTEngine::initGPU()
@@ -80,7 +77,6 @@ void TensorRTEngine::initGPU()
 void TensorRTEngine::load(const std::string& model_path)
 {
     initGPU();
-    registerAllStages();
     initLibNvInferPlugins(static_cast<void*>(&logger_), "");
 
     std::string ext = fs::path(model_path).extension().string();
@@ -97,81 +93,14 @@ void TensorRTEngine::load(const std::string& model_path)
     allocateBuffers();
 }
 
-void TensorRTEngine::loadFromConfig(const std::string& config_path)
+void TensorRTEngine::loadFromEngineConfig(const std::string& config_path)
 {
+    // Parse only the engine section: model_path, precision, device_id,
+    // dynamic_batch, calibration. Pre/post-process pipelines are handled by
+    // Infer::loadFromConfig.
     auto config = parsePipelineConfig(config_path);
     config_ = config.engine;
     load(config_.model_path);
-
-    // Canonical fusion at config level (GPU only: prepare is a CUDA kernel).
-    if (gpuAvailable())
-        fuseCanonicalPrepareChain(config.preprocess);
-
-    auto& pre_reg = PreStageRegistry::instance();
-    auto& post_reg = PostStageRegistry::instance();
-
-    auto resolveDevice = [](const std::string& impl) -> Device
-    {
-        if (impl == "cpu") return Device::kCPU;
-        if (impl == "gpu") return Device::kGPU;
-        return gpuAvailable() ? Device::kGPU : Device::kCPU;
-    };
-
-    if (config.preprocess.isPreset())
-    {
-        throw std::runtime_error(
-            "Preprocess preset '" + config.preprocess.preset_name +
-            "' not implemented yet. Use pipeline instead.");
-    }
-    else if (!config.preprocess.stages.empty())
-    {
-        Pipeline<IPreStage, PreContext> pipeline;
-        for (auto& sc : config.preprocess.stages)
-        {
-            Device device = resolveDevice(sc.impl);
-            auto stage = pre_reg.create(sc.name, device);
-            if (!stage)
-            {
-                throw std::runtime_error(
-                    "Unknown preprocess stage (or missing " +
-                    std::string(device == Device::kGPU ? "GPU" : "CPU") +
-                    " implementation): " + sc.name);
-            }
-            if (!sc.params.is_null())
-                stage->configureParams(sc.params);
-            pipeline.addStage(std::move(stage));
-        }
-        pre_pipeline_ = std::move(pipeline);
-        pre_pipeline_.validate();
-    }
-
-    if (config.postprocess.isPreset())
-    {
-        throw std::runtime_error(
-            "Postprocess preset '" + config.postprocess.preset_name +
-            "' not implemented yet. Use pipeline instead.");
-    }
-    else if (!config.postprocess.stages.empty())
-    {
-        Pipeline<IPostStage, PostContext> pipeline;
-        for (auto& sc : config.postprocess.stages)
-        {
-            Device device = resolveDevice(sc.impl);
-            auto stage = post_reg.create(sc.name, device);
-            if (!stage)
-            {
-                throw std::runtime_error(
-                    "Unknown postprocess stage (or missing " +
-                    std::string(device == Device::kGPU ? "GPU" : "CPU") +
-                    " implementation): " + sc.name);
-            }
-            if (!sc.params.is_null())
-                stage->configureParams(sc.params);
-            pipeline.addStage(std::move(stage));
-        }
-        post_pipeline_ = std::move(pipeline);
-        post_pipeline_.validate();
-    }
 }
 
 void TensorRTEngine::buildEngine(const std::string& onnx_path)
@@ -202,6 +131,8 @@ void TensorRTEngine::allocateBuffers()
     int32_t nb_tensors = engine_->getNbIOTensors();
     device_buffers_.resize(nb_tensors);
     buffer_sizes_.resize(nb_tensors);
+    input_count_ = 0;
+    output_count_ = 0;
 
     for (int32_t i = 0; i < nb_tensors; ++i)
     {
@@ -211,6 +142,11 @@ void TensorRTEngine::allocateBuffers()
         size_t byte_size = getVolume(dims) * getDataTypeSize(dtype);
         buffer_sizes_[i] = byte_size;
         CUDA_CHECK(cudaMalloc(&device_buffers_[i], byte_size));
+
+        if (engine_->getTensorIOMode(name) == nvinfer1::TensorIOMode::kINPUT)
+            ++input_count_;
+        else
+            ++output_count_;
     }
 }
 
@@ -308,111 +244,43 @@ void TensorRTEngine::infer(
     CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 
-void TensorRTEngine::infer(const cv::Mat* images, int batch_size)
+void* TensorRTEngine::getInputDeviceBuffer(size_t idx) const
 {
-    if (!pre_pipeline_.empty())
-    {
-        pre_ctx_.batch_size = batch_size;
-        pre_ctx_.cpu_images.assign(images, images + batch_size);
-        pre_ctx_.stream = stream_;
-        pre_ctx_.cv_stream = cv::cuda::StreamAccessor::wrapStream(stream_);
-
-        auto input_tensors = getInputTensors();
-        if (!input_tensors.empty())
-        {
-            nvinfer1::Dims dims = engine_->getTensorShape(input_tensors[0].name.c_str());
-            if (dims.nbDims == 4)
-            {
-                pre_ctx_.target_h = dims.d[2];
-                pre_ctx_.target_w = dims.d[3];
-            }
-        }
-
-        pre_ctx_.device_output = device_buffers_[0];
-        pre_pipeline_.run(pre_ctx_);
-    }
-
+    // Input buffers are the first `input_count_` entries in device_buffers_.
+    size_t input_idx = 0;
     int32_t nb_tensors = engine_->getNbIOTensors();
     for (int32_t i = 0; i < nb_tensors; ++i)
     {
-        const char* name = engine_->getIOTensorName(i);
-        if (engine_->getTensorIOMode(name) == nvinfer1::TensorIOMode::kINPUT)
+        if (engine_->getTensorIOMode(engine_->getIOTensorName(i)) ==
+            nvinfer1::TensorIOMode::kINPUT)
         {
-            nvinfer1::Dims shape = engine_->getTensorShape(name);
-            if (config_.enable_dynamic_batch)
-            {
-                shape.d[0] = batch_size;
-                context_->setInputShape(name, shape);
-            }
-            context_->setTensorAddress(name, device_buffers_[i]);
-        }
-        else
-        {
-            context_->setTensorAddress(name, device_buffers_[i]);
+            if (input_idx == idx)
+                return device_buffers_[i];
+            ++input_idx;
         }
     }
-
-    if (!context_->enqueueV3(stream_))
-        throw std::runtime_error("TensorRT inference failed");
-
-    runPostPipeline(batch_size);
+    return nullptr;
 }
 
-void TensorRTEngine::runPostPipeline(int batch_size)
+void* TensorRTEngine::getOutputDeviceBuffer(size_t idx) const
 {
-    post_ctx_.batch_size = batch_size;
-    post_ctx_.stream = stream_;
-
-    // Locate the primary (first) output tensor.
+    size_t output_idx = 0;
     int32_t nb_tensors = engine_->getNbIOTensors();
-    int first_output = -1;
-    nvinfer1::Dims out_shape;
     for (int32_t i = 0; i < nb_tensors; ++i)
     {
-        const char* name = engine_->getIOTensorName(i);
-        if (engine_->getTensorIOMode(name) == nvinfer1::TensorIOMode::kOUTPUT)
+        if (engine_->getTensorIOMode(engine_->getIOTensorName(i)) ==
+            nvinfer1::TensorIOMode::kOUTPUT)
         {
-            first_output = i;
-            out_shape = context_->getTensorShape(name);
-            break;
+            if (output_idx == idx)
+                return device_buffers_[i];
+            ++output_idx;
         }
     }
-    if (first_output < 0) return;
-
-    // GPU-first pipeline: dense reductions run on device and the chain itself
-    // decides when to cross to host (via the 'download' stage). Full-download
-    // mode: empty pipeline or CPU-first chain gets the whole raw tensor.
-    bool gpu_first =
-        !post_pipeline_.empty() &&
-        post_pipeline_.firstInputForm() == DataForm::kDeviceBlob;
-
-    post_ctx_.shape.assign(out_shape.d, out_shape.d + out_shape.nbDims);
-    post_ctx_.device_data = device_buffers_[first_output];
-    post_ctx_.device_dtype = PostDType::kF32;
-
-    if (gpu_first)
-    {
-        raw_output_.clear();
-    }
-    else
-    {
-        size_t count = 1;
-        for (int d : post_ctx_.shape) count *= static_cast<size_t>(d);
-        post_ctx_.host_data.resize(count);
-        CUDA_CHECK(cudaMemcpyAsync(post_ctx_.host_data.data(), device_buffers_[first_output],
-            count * sizeof(float), cudaMemcpyDeviceToHost, stream_));
-        CUDA_CHECK(cudaStreamSynchronize(stream_));
-
-        // getRawOutput() mirrors the primary output (reused storage, no
-        // per-frame allocation).
-        raw_output_.assign(post_ctx_.host_data.begin(), post_ctx_.host_data.end());
-    }
-
-    if (!post_pipeline_.empty())
-    {
-        post_pipeline_.run(post_ctx_);
-    }
+    return nullptr;
 }
+
+size_t TensorRTEngine::inputBufferCount() const { return input_count_; }
+size_t TensorRTEngine::outputBufferCount() const { return output_count_; }
 
 std::vector<std::vector<int>> TensorRTEngine::getActualOutputShapes() const
 {
@@ -428,16 +296,6 @@ std::vector<std::vector<int>> TensorRTEngine::getActualOutputShapes() const
         }
     }
     return shapes;
-}
-
-void TensorRTEngine::setPreprocessPipeline(Pipeline<IPreStage, PreContext> pipeline)
-{
-    pre_pipeline_ = std::move(pipeline);
-}
-
-void TensorRTEngine::setPostprocessPipeline(Pipeline<IPostStage, PostContext> pipeline)
-{
-    post_pipeline_ = std::move(pipeline);
 }
 
 } // namespace anytrt

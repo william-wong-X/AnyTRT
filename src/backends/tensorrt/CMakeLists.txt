@@ -1,6 +1,7 @@
 add_library(anytrt_backend STATIC
     model_loader.cpp
     tensorrt_engine.cpp
+    infer.cpp
     int8_calibrator.cpp
     pipeline_config.cpp
 )

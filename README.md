@@ -54,6 +54,8 @@ cmake --build build -j$(nproc)
 ./build/tests/anytrt_kernel_smoke    # kernel & pipeline smoke tests (no model needed)
 ```
 
+> **Note**: `tests/` currently contains only `kernel_smoke.cpp` (CUDA kernels + prepare stage, no ONNX model required). There are no end-to-end engine integration tests yet; `examples/` is also missing. Contributions welcome.
+
 ## Configuration
 
 ```jsonc
@@ -92,6 +94,37 @@ cmake --build build -j$(nproc)
   `{ "stage": "download" }` at the device boundary (e.g. after a GPU `argmax`
   and before CPU `depth_colormap`); validation rejects anything else.
 
+## Architecture
+
+Two classes split the concerns:
+
+| Class | Responsibility | Header |
+|-------|---------------|--------|
+| `TensorRTEngine` | Pure TensorRT backend: model load/build, execution context, device buffers, `enqueueV3` | `anytrt/tensorrt_engine.h` |
+| `Infer` | Pipeline orchestration: pre-pipeline → TensorRT enqueue → post-pipeline, result getters | `anytrt/infer.h` |
+
+Usage example:
+
+```cpp
+#include "anytrt/infer.h"
+
+anytrt::Infer infer;
+infer.loadFromConfig("config.json");   // parses engine + pre/post pipelines
+infer.infer(images, batch_size);        // pre → TRT → post
+
+auto dets = infer.getDetections();
+auto texts = infer.getTexts();
+```
+
+`TensorRTEngine` can also be used directly for low-level tensor inference
+without any pipeline:
+
+```cpp
+anytrt::TensorRTEngine engine;
+engine.load("model.engine");
+engine.infer(inputs, outputs, batch_size);
+```
+
 ## Directory Structure
 
 ```
@@ -100,14 +133,16 @@ AnyTRT/
 │   ├── common.h                 # CUDA_CHECK, TRTLogger, CudaStream
 │   ├── types.h                  # EngineConfig, result types
 │   ├── model_type.h             # 12 ModelType enum + detectModelType()
-│   ├── tensorrt_engine.h        # TensorRTEngine main class
+│   ├── tensorrt_engine.h        # TensorRTEngine — pure TensorRT backend
+│   ├── infer.h                  # Infer — pipeline orchestration + full inference
 │   ├── stage.h                  # IPreStage/IPostStage, Pipeline, DataForm, contexts
 │   ├── stage_registry.h         # Dual CPU/GPU stage registries
 │   └── pipeline_config.h        # PipelineConfig, parsePipelineConfig(), fusion
 ├── src/
 │   ├── backends/tensorrt/       # TensorRT backend
 │   │   ├── model_loader.cpp     # ONNX→.engine build + cache
-│   │   ├── tensorrt_engine.cpp  # Engine init, buffer alloc, inference
+│   │   ├── tensorrt_engine.cpp  # TensorRT engine, context, buffers, enqueue
+│   │   ├── infer.cpp            # Pipeline orchestration: pre → enqueue → post
 │   │   ├── pipeline_config.cpp  # JSON config parser + prepare-chain fusion
 │   │   └── int8_calibrator.cpp  # INT8 calibration
 │   └── nodes/                   # Stage implementations
@@ -117,6 +152,23 @@ AnyTRT/
 │       └── postprocess/stages/  # argmax, ctc_decode, pose_heatmap_decode (GPU+CPU),
 │                                # download, nms, conf_filter, topk, yolo_decode, ...
 ├── tests/                       # kernel_smoke (no-model smoke tests)
+├── examples/                    # (missing) usage examples — not yet added
 ├── cmake/                       # CMake modules
 └── 3rdparty/                    # Pre-built dependencies (gitignored)
 ```
+
+## Status & Roadmap
+
+| Area | Status |
+|------|--------|
+| TensorRTEngine (pure TensorRT backend) | ✅ Complete |
+| Infer (pipeline orchestration + full inference) | ✅ Complete |
+| Core pipeline (pre + post stages, CPU/GPU registry) | ✅ Complete |
+| Fused `prepare` kernel (single-pass uint8 preprocess) | ✅ Complete |
+| `download` stage (device→host post boundary) | ✅ Complete |
+| JSON config → pipeline auto-wiring | ✅ Complete |
+| Stage timing (`ANYTRT_STAGE_TIMING=1`) | ✅ Complete |
+| Dynamic batch + INT8 calibration | ✅ Complete |
+| End-to-end usage examples | ❌ Missing (`examples/` not added) |
+| Integration tests (engine + ONNX model) | ❌ Missing (`tests/` has smoke test only) |
+| Pipeline presets (`"name": "yolov8"` without `pipeline`) | ❌ Not implemented — use explicit `pipeline` array |
